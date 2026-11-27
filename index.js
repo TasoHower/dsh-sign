@@ -32,6 +32,7 @@ import { mkdirSync } from 'node:fs'
 import path from 'node:path'
 
 import { Vault } from './lib/crypto.js'
+import { BACKEND_LABELS, createKeychain } from './lib/keychain.js'
 import { SecretStore, POLICIES } from './lib/store.js'
 import { registerSecretTools } from './lib/tools.js'
 import { handlePanelRequest } from './lib/routes.js'
@@ -53,7 +54,13 @@ function resolveConfig(raw) {
   const directory = text(config.directory) ?? path.join(home, 'dsh-sign')
   return {
     directory: expandHome(directory),
-    protection: oneOf(text(config.protection), ['keyfile', 'passphrase'], 'keyfile'),
+    // 私钥默认进系统钥匙串（macOS 钥匙串 / Windows DPAPI / Linux Secret Service）。
+    // allowKeychainFallback 决定钥匙串不可用时是否退回 $DSH_HOME 下的 0600 文件：
+    // 默认允许（否则一个被系统拒绝的钥匙串会让密钥箱彻底不可用），但回退一定
+    // 写日志并在面板上明确标成「私钥回落为本地文件」，不做无声降级。
+    keychainService: text(config.keychainService) ?? 'dsh-sign',
+    keychainAccount: text(config.keychainAccount) ?? 'vault-private-key',
+    allowKeychainFallback: flag(config.allowKeychainFallback, true),
     defaultPolicy: oneOf(text(config.defaultPolicy), POLICIES, 'ask'),
     allowAgentDelete: flag(config.allowAgentDelete, false),
     maxEntries: clampInt(config.maxEntries, 500, 1, 500),
@@ -75,23 +82,51 @@ export function apply(ctx, rawConfig) {
   const config = resolveConfig(rawConfig)
   mkdirSync(config.directory, { recursive: true, mode: 0o700 })
 
+  const keychain = createKeychain({ service: config.keychainService, account: config.keychainAccount })
   const vault = new Vault({
     dir: config.directory,
-    protection: config.protection,
+    keychain,
+    keychainFallback: config.allowKeychainFallback ? 'file' : 'error',
     logger: ctx.logger,
   })
 
-  // 全新安装按 keyfile 模式惰性创建：空安装不该因为目录不可写而启动失败；
-  // passphrase 模式必须由人来建，不能悄悄塞一个密钥文件了事。
-  if (vault.status === 'empty' && config.protection === 'keyfile') {
+  /**
+   * 初始化是异步的（钥匙串调用是异步的），而插件 apply 是同步的。
+   * 因此这里只启动一次「首次准备」，读写前统一 await 它：
+   *   - 空目录 → 生成 X25519 密钥对、私钥进钥匙串、建立 v2 密钥箱；
+   *   - v1 旧箱 → 顺带迁移到椭圆曲线格式；
+   *   - 已有 v2 → 从钥匙串取私钥解包数据密钥。
+   * 失败不抛出（否则整个 profile 起不来），只记下原因由面板与工具如实报告。
+   */
+  const ready = (async () => {
     try {
-      vault.provision()
+      if (vault.status === 'empty') {
+        const created = await vault.provision()
+        if (created.ok !== true) {
+          ctx.logger?.warn?.(`dsh-sign: 无法创建密钥箱：${created.reason ?? '未知原因'}`)
+          return
+        }
+        ctx.logger?.info?.(`dsh-sign: 已在 ${config.directory} 建立密钥箱，私钥存放于 ${created.backend}`)
+        return
+      }
+      if (vault.descriptor?.version === 1) {
+        const migrated = await vault.migrate()
+        if (migrated.ok === true && migrated.migrated === true) {
+          ctx.logger?.info?.(`dsh-sign: 旧版密钥箱已迁移到椭圆曲线格式，私钥存放于 ${migrated.backend}`)
+          return
+        }
+        if (migrated.ok !== true) ctx.logger?.warn?.(`dsh-sign: 旧版密钥箱迁移失败：${migrated.reason}`)
+      }
+      if (vault.locked && !vault.needsPassphrase) {
+        const unlocked = await vault.unlockWithKeyring()
+        if (unlocked.ok !== true) ctx.logger?.warn?.(`dsh-sign: 密钥箱未能自动解锁：${unlocked.reason}`)
+      }
     } catch (error) {
-      ctx.logger?.warn?.(`dsh-sign: 无法在 ${vault.filePath} 创建密钥箱：${describeError(error)}`)
+      ctx.logger?.warn?.(`dsh-sign: 密钥箱初始化失败：${describeError(error)}`)
     }
-  }
+  })()
 
-  const store = new SecretStore({ vault, config, logger: ctx.logger })
+  const store = new SecretStore({ vault, config, logger: ctx.logger, ready })
 
   /* ------------------------------------------------------- 空闲自动上锁 */
 
@@ -127,10 +162,10 @@ export function apply(ctx, rawConfig) {
       touchIdle()
       return store.saveEntry(input, actor)
     },
-    /** 用口令解锁，并记一次活动时间。 */
+    /** 用口令解开第二把锁，并记一次活动时间。 */
     unlock(passphrase) {
       try {
-        vault.unlock(passphrase)
+        vault.unlockWithPassphrase(passphrase)
         touchIdle()
         store.record({ action: 'vault.unlock', actor: 'user', status: 'ok' })
         return { ok: true, status: store.status() }
@@ -138,18 +173,29 @@ export function apply(ctx, rawConfig) {
         return { ok: false, status: store.status(), message: describeError(error) }
       }
     },
-    /** 丢弃 passphrase 模式下的内存密钥。 */
+    /** 丢弃内存中的数据密钥，回到锁定态。 */
     lock() {
-      if (vault.protection !== 'passphrase') return { ok: false, message: '该密钥箱是 keyfile 保护，无需上锁' }
       vault.lock()
       store.record({ action: 'vault.lock', actor: 'user', status: 'ok' })
       return { ok: true, status: store.status() }
     },
-    /** 创建密钥箱，或把 keyfile 模式迁移成口令保护。 */
-    provision(passphrase) {
-      vault.provision({ passphrase })
-      store.record({ action: 'vault.provision', actor: 'user', status: 'ok', detail: vault.protection })
+    /** 从系统钥匙串重新取私钥解锁（用户重进面板时的常规动作）。 */
+    async unlockWithKeyring() {
+      const result = await vault.unlockWithKeyring()
+      if (result.ok !== true) return { ok: false, status: store.status(), message: result.reason }
+      touchIdle()
+      store.record({ action: 'vault.unlock', actor: 'user', status: 'ok', detail: 'keyring' })
       return { ok: true, status: store.status() }
+    },
+    /** 为已有密钥箱启用口令，作为第二把锁。 */
+    addPassphrase(passphrase) {
+      try {
+        vault.addPassphrase(passphrase)
+        store.record({ action: 'vault.passphrase.enable', actor: 'user', status: 'ok' })
+        return { ok: true, status: store.status() }
+      } catch (error) {
+        return { ok: false, status: store.status(), message: describeError(error) }
+      }
     },
     /**
      * 供人查看一个条目。`deny` 在口令模式下要再验一次口令——这是唯一让
@@ -159,11 +205,13 @@ export function apply(ctx, rawConfig) {
       if (vault.locked) return { ok: false, code: 'locked', message: '密钥箱已锁定。' }
       const entry = store.rawEntry(id)
       if (entry === undefined) return { ok: false, code: 'missing', message: '该条目已不存在。' }
-      if (entry.policy === 'deny' && vault.protection === 'passphrase') {
+      // deny 条目在启用了口令时要求再验一次口令：钥匙串私钥 agent 也能拿，
+      // 口令它没有，这是「连 agent 也读不到」唯一站得住的机制。
+      if (entry.policy === 'deny' && vault.descriptor?.passphraseWrap !== undefined) {
         if (typeof passphrase !== 'string' || passphrase === '') {
           return { ok: false, code: 'passphrase-required', name: entry.name }
         }
-        if (!vault.verify(passphrase)) {
+        if (!vault.verifyPassphrase(passphrase)) {
           return { ok: false, code: 'passphrase-wrong', message: '口令不正确。' }
         }
       }

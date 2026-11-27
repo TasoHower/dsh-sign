@@ -1,23 +1,30 @@
 # dsh-sign bundle patch：把这个双半段插件插进 profile 的 Loader 树。
 #
-# 行 id 必须与 index.js 的 `export const name` 一致（dsh-sign），
-# 否则 Loader 里出现的行名与插件自报名不符，日志会难以对照。
+# 行 id 必须与 index.js 的 `export const name` 一致（dsh-sign）。
+#
+# 加密方案（v2）：X25519 椭圆曲线 + HKDF-SHA256 + AES-256-GCM。
+#   - 数据密钥随机生成，用 X25519 公钥包裹（ECIES），只有密文与被包裹的
+#     数据密钥写进 vault.json；
+#   - 私钥在插件初始化时写进系统密钥目录：macOS 钥匙串 / Windows DPAPI /
+#     Linux Secret Service，私钥永不进 argv、不落 vault.json、不进日志。
 #
 # 配置项（都可省略，省略即用括号里的默认值）：
-#   directory:           密钥箱目录（$DSH_HOME/dsh-sign）
-#   protection:          keyfile | passphrase（keyfile）
-#   defaultPolicy:       auto | ask | deny（ask）
-#   allowAgentDelete:    是否允许 agent 删除条目（false）
-#   maxEntries:          条目上限（500）
-#   auditLimit:          审计保留条数（800）
-#   inlineApprovalTtlMs: 对话内审批等待上限毫秒数（120000）
-#   requestTtlMs:        面板排队申请的有效期毫秒数（900000）
-#   lockIdleMinutes:     passphrase 模式空闲自动上锁分钟数，0 关闭（0）
-#   promptNote:          是否向系统提示词加一段使用说明（true）
+#   directory:              密钥箱目录（$DSH_HOME/dsh-sign）
+#   keychainService:        钥匙串条目的 service 名（dsh-sign）
+#   keychainAccount:        钥匙串条目的 account 名（vault-private-key）
+#   allowKeychainFallback:  钥匙串不可用时是否退回 $DSH_HOME 下的 0600 私钥文件
+#                           （true；回退会写日志并在面板标注，不做无声降级）
+#   defaultPolicy:          新建条目的默认权限 auto | ask | deny（ask）
+#   allowAgentDelete:       是否允许 agent 删除条目（false）
+#   maxEntries:             条目上限（500）
+#   auditLimit:             审计保留条数（800）
+#   inlineApprovalTtlMs:    对话内审批等待上限毫秒数（120000）
+#   requestTtlMs:           面板排队申请的有效期毫秒数（900000）
+#   lockIdleMinutes:        空闲自动上锁分钟数，0 关闭（0）
+#   promptNote:             是否向系统提示词加一段使用说明（true）
 - insert:
     - id: dsh-sign
       name: dsh-sign
       config:
-        protection: keyfile
         defaultPolicy: ask
         allowAgentDelete: false

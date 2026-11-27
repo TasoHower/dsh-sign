@@ -35,8 +35,11 @@ window.__ModuleLoader__.load({
       'status.unavailable': '不可用',
       'status.entries': '{n} 条',
       'status.pending': '{n} 条待授权',
-      'protection.keyfile': '本机密钥文件保护',
-      'protection.passphrase': '口令保护',
+      'protection.keyring': '私钥在系统钥匙串',
+      'protection.keyring+passphrase': '钥匙串私钥 + 口令',
+      'protection.file-fallback': '私钥回落为本地文件',
+      'status.algorithm': 'X25519 · HKDF-SHA256 · AES-256-GCM',
+      'action.keyring': '从钥匙串解锁',
       'action.lock': '上锁',
       'action.unlock': '解锁',
       'action.relock': '重新上锁',
@@ -105,8 +108,8 @@ window.__ModuleLoader__.load({
       'passphrase.required': '查看该条目需要再次输入口令',
       'hint.scope': '权限按条目设置；批准只对发起申请的会话有效，选择 0 分钟表示长期有效。',
       'hint.agentdelete': 'agent 侧删除已由配置禁用。',
-      'security.keyfile':
-        '本机密钥文件模式下，密钥与密钥箱同目录存放：它能防止备份、grep 与截图泄露，但挡不住以你的身份运行的进程。需要更强的边界请启用口令保护。',
+      'security.keychain':
+        '私钥保存在系统钥匙串（macOS 钥匙串 / Windows DPAPI / Linux Secret Service），只有密文与被包裹的数据密钥留在 vault.json：备份、grep、拷走 vault.json 都拿不到明文。但 agent 的进程与宿主同属一个 OS 用户，仍能读同一个钥匙串条目；要挡住它，请再加一道口令。',
     }
 
     const en = {
@@ -120,8 +123,11 @@ window.__ModuleLoader__.load({
       'status.unavailable': 'Unavailable',
       'status.entries': '{n} entries',
       'status.pending': '{n} pending',
-      'protection.keyfile': 'Key file on this machine',
-      'protection.passphrase': 'Passphrase protected',
+      'protection.keyring': 'Private key in the OS keychain',
+      'protection.keyring+passphrase': 'Keychain key + passphrase',
+      'protection.file-fallback': 'Private key in a local file (fallback)',
+      'status.algorithm': 'X25519 · HKDF-SHA256 · AES-256-GCM',
+      'action.keyring': 'Unlock with the keychain',
       'action.lock': 'Lock',
       'action.unlock': 'Unlock',
       'action.relock': 'Lock again',
@@ -190,8 +196,8 @@ window.__ModuleLoader__.load({
       'passphrase.required': 'Revealing this entry needs the passphrase again',
       'hint.scope': 'Access is per entry. An approval covers only the session that asked; 0 minutes means no expiry.',
       'hint.agentdelete': 'Agent-side deletion is disabled by configuration.',
-      'security.keyfile':
-        'In key-file mode the key sits beside the vault: that protects backups, greps and screenshots, but not a process running as you. Turn on passphrase protection for a stronger boundary.',
+      'security.keychain':
+        'The private key lives in the OS keychain (macOS Keychain / Windows DPAPI / Linux Secret Service); only ciphertext and the wrapped data key stay in vault.json, so backups, greps and a copied vault.json reveal nothing. The agent still runs as the same OS user and can read the same keychain item, so add a passphrase when you need a boundary against it.',
     }
 
     /* ------------------------------------------------------------ 工具 */
@@ -411,7 +417,9 @@ window.__ModuleLoader__.load({
 
       const status = state.status
       const locked = status?.vault === 'locked'
-      const isPassphrase = status?.protection === 'passphrase'
+      // 口令是第二把锁：只看箱子里有没有 passphraseWrap，而不是看一个枚举值。
+      const hasPassphrase = status?.protection === 'keyring+passphrase'
+      const keySource = status?.keySource ?? status?.config?.protection
       const pendingCount = state.requests.length
 
       /* -------- 动作 -------- */
@@ -427,9 +435,16 @@ window.__ModuleLoader__.load({
         setRevealed({})
       })
 
-      const provision = () =>
+      // 私钥在钥匙串里，所以「解锁」有两条路：让宿主再从钥匙串取一次私钥，
+      // 或者再输一次口令（启用口令后必需）。
+      const unlockKeyring = () =>
         run(async () => {
-          await api(base, '/provision', { body: { passphrase: provisionValue } })
+          await api(base, '/unlock-keyring', { body: {} })
+        })
+
+      const addPassphrase = () =>
+        run(async () => {
+          await api(base, '/passphrase', { body: { passphrase: provisionValue } })
           setProvisionValue('')
         })
 
@@ -524,12 +539,19 @@ window.__ModuleLoader__.load({
                   h(
                     'span',
                     { key: 'mode', className: 'dssg-badge' },
-                    isPassphrase ? t('protection.passphrase') : t('protection.keyfile'),
+                    hasPassphrase || keySource === 'file-fallback'
+                      ? t(hasPassphrase ? 'protection.keyring+passphrase' : 'protection.file-fallback')
+                      : t('protection.keyring'),
                   ),
                   h(
                     'span',
                     { key: 'count', className: 'dssg-badge' },
                     t('status.entries').replace('{n}', String(status.entryCount ?? 0)),
+                  ),
+                  h(
+                    'span',
+                    { key: 'algo', className: 'dssg-badge dssg-mono' },
+                    t('status.algorithm'),
                   ),
                   pendingCount > 0
                     ? h(
@@ -557,18 +579,17 @@ window.__ModuleLoader__.load({
             { type: 'button', className: 'dssg-btn', onClick: refresh, disabled: busy },
             t('action.refresh'),
           ),
-          isPassphrase
+          locked
             ? h(
                 'button',
-                {
-                  type: 'button',
-                  className: 'dssg-btn',
-                  onClick: lock,
-                  disabled: busy || locked,
-                },
-                locked ? t('action.unlock') : t('action.relock'),
+                { type: 'button', className: 'dssg-btn', onClick: unlockKeyring, disabled: busy },
+                t('action.keyring'),
               )
-            : null,
+            : h(
+                'button',
+                { type: 'button', className: 'dssg-btn', onClick: lock, disabled: busy },
+                t('action.relock'),
+              ),
           h(
             'button',
             {
@@ -583,7 +604,7 @@ window.__ModuleLoader__.load({
       )
 
       const unlockCard =
-        locked && isPassphrase
+        locked
           ? h(
               'div',
               { className: 'dssg-card' },
@@ -612,7 +633,7 @@ window.__ModuleLoader__.load({
           : null
 
       const provisionCard =
-        !isPassphrase && !locked
+        !hasPassphrase && !locked
           ? h(
               'div',
               { className: 'dssg-card' },
@@ -634,7 +655,7 @@ window.__ModuleLoader__.load({
                   {
                     type: 'button',
                     className: 'dssg-btn primary',
-                    onClick: provision,
+                    onClick: addPassphrase,
                     disabled: busy || provisionValue.length < 8,
                   },
                   t('provision.submit'),
@@ -693,8 +714,8 @@ window.__ModuleLoader__.load({
           form !== null ? renderForm() : null,
           actionError === null ? null : h('div', { className: 'dssg-error' }, t('error.action').replace('{message}', actionError)),
           content,
-          !isPassphrase && !locked
-            ? h('div', { className: 'dssg-note' }, t('security.keyfile'))
+          !hasPassphrase && !locked
+            ? h('div', { className: 'dssg-note' }, t('security.keychain'))
             : null,
         ),
       )
@@ -815,7 +836,7 @@ window.__ModuleLoader__.load({
                       className: 'dssg-btn',
                       disabled: busy,
                       onClick: () => {
-                        if (entry.policy === 'deny' && isPassphrase) setPassphraseFor(entry.id)
+                        if (entry.policy === 'deny' && hasPassphrase) setPassphraseFor(entry.id)
                         else reveal(entry)
                       },
                     },
