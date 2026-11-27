@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="300" viewBox="0 0 640 300" fill="none" role="img" aria-label="A vault handing three secrets to an agent: one directly, one through a human approval gate, and one refused">
+  <defs>
+    <linearGradient id="pv-vault" x1="60" y1="70" x2="170" y2="230" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#7C6BF0"/>
+      <stop offset="1" stop-color="#3B4EE0"/>
+    </linearGradient>
+    <linearGradient id="pv-agent" x1="470" y1="90" x2="580" y2="220" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#4C6EF5"/>
+      <stop offset="1" stop-color="#2F3FB5"/>
+    </linearGradient>
+    <linearGradient id="pv-gate" x1="300" y1="120" x2="360" y2="180" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#F5A623"/>
+      <stop offset="1" stop-color="#D9820B"/>
+    </linearGradient>
+  </defs>
+
+  <!-- 背景保持透明，避免与浅色/深色主题冲突 -->
+
+  <!-- 密钥箱：锁体 + 锁梁 + 锁孔，与插件图标同一造型语言 -->
+  <rect x="60" y="96" width="104" height="112" rx="18" fill="url(#pv-vault)"/>
+  <path d="M84 98V82C84 67.6 94.9 56 108 56C121.1 56 132 67.6 132 82V98"
+        stroke="#FFFFFF" stroke-opacity="0.92" stroke-width="9" stroke-linecap="round" fill="none"/>
+  <circle cx="112" cy="146" r="11" fill="#FFFFFF"/>
+  <path d="M112 157V176" stroke="#FFFFFF" stroke-width="9" stroke-linecap="round"/>
+
+  <!-- 三条权限通道：绿（自动）、琥珀（需批准）、红（拒绝） -->
+  <path d="M176 124H452" stroke="#2FA36B" stroke-width="4" stroke-linecap="round"/>
+  <path d="M444 118L454 124L444 130" stroke="#2FA36B" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+
+  <path d="M176 152H286" stroke="#D9820B" stroke-width="4" stroke-linecap="round" stroke-dasharray="10 8"/>
+  <path d="M366 152H452" stroke="#D9820B" stroke-width="4" stroke-linecap="round"/>
+  <path d="M444 146L454 152L444 158" stroke="#D9820B" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+
+  <path d="M176 180H286" stroke="#E0413F" stroke-width="4" stroke-linecap="round"/>
+  <path d="M292 172V196" stroke="#E0413F" stroke-width="4" stroke-linecap="round"/>
+
+  <!-- 人工审批闸门：只有人这一侧能把它抬起来 -->
+  <rect x="300" y="118" width="56" height="68" rx="12" fill="url(#pv-gate)"/>
+  <path d="M316 152L328 164L344 138" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+
+  <!-- 人：一个圆头 + 肩线，表示批准由人做出 -->
+  <circle cx="328" cy="94" r="11" fill="#F5A623" fill-opacity="0.9"/>
+  <path d="M308 118C308 108 317 102 328 102C339 102 348 108 348 118" stroke="#F5A623" stroke-opacity="0.9" stroke-width="6" stroke-linecap="round" fill="none"/>
+
+  <!-- 拒绝：通道在闸门前就被截断，用叉号表达 -->
+  <circle cx="302" cy="184" r="15" fill="#E0413F" fill-opacity="0.12"/>
+  <path d="M296 178L308 190" stroke="#E0413F" stroke-width="4" stroke-linecap="round"/>
+  <path d="M308 178L296 190" stroke="#E0413F" stroke-width="4" stroke-linecap="round"/>
+
+  <!-- agent：圆角方形的机器面孔 -->
+  <rect x="466" y="88" width="108" height="128" rx="20" fill="url(#pv-agent)"/>
+  <circle cx="500" cy="140" r="9" fill="#FFFFFF"/>
+  <circle cx="540" cy="140" r="9" fill="#FFFFFF"/>
+  <path d="M502 172H538" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round"/>
+  <path d="M520 88V70" stroke="#2F3FB5" stroke-width="6" stroke-linecap="round"/>
+  <circle cx="520" cy="62" r="8" fill="#4C6EF5"/>
+
+  <!-- 审计：箱底的记录条，说明每次读取都会留下痕迹 -->
+  <rect x="72" y="232" width="80" height="10" rx="5" fill="#3B4EE0" fill-opacity="0.45"/>
+  <rect x="72" y="250" width="56" height="10" rx="5" fill="#3B4EE0" fill-opacity="0.3"/>
+  <rect x="72" y="268" width="68" height="10" rx="5" fill="#3B4EE0" fill-opacity="0.18"/>
+
+  <!-- 锁窗投影：agent 一侧的权限刻度 -->
+  <rect x="486" y="196" width="16" height="6" rx="3" fill="#FFFFFF" fill-opacity="0.9"/>
+  <rect x="508" y="196" width="16" height="6" rx="3" fill="#FFFFFF" fill-opacity="0.6"/>
+  <rect x="530" y="196" width="16" height="6" rx="3" fill="#FFFFFF" fill-opacity="0.3"/>
+</svg>

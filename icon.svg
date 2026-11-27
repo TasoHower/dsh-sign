@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none" role="img" aria-label="DSH Secrets">
+  <defs>
+    <linearGradient id="dshsign-body" x1="7" y1="8" x2="29" y2="30" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#7C6BF0"/>
+      <stop offset="1" stop-color="#3B4EE0"/>
+    </linearGradient>
+  </defs>
+  <!-- 锁体：一个圆角方框，取「仓库」的含义 -->
+  <rect x="6.5" y="13.5" width="23" height="16" rx="4.2" fill="url(#dshsign-body)"/>
+  <!-- 锁梁：真正的钥匙环，中间留空以透出背景 -->
+  <path d="M12.4 13.6V11.2C12.4 8.06 14.9 5.6 18 5.6C21.1 5.6 23.6 8.06 23.6 11.2V13.6"
+        stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round" fill="none"/>
+  <!-- 锁孔与钥匙槽 -->
+  <circle cx="18" cy="19.4" r="2.5" fill="#FFFFFF"/>
+  <path d="M18 21.6V25.2" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round"/>
+</svg>

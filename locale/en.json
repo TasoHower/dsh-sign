@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Secrets",
+    "description": "An encrypted local vault for passwords, tokens and environment blocks, with a per-entry access policy: the agent takes automatic entries itself, asks for the ones that need approval (inline in the conversation, or queued in the panel), and is refused the ones marked deny. Every read is audited.",
+    "detail": "docs/DETAIL.en.md"
+  }
+}

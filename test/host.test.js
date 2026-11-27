@@ -1,0 +1,621 @@
+/**
+ * dsh-sign —— 宿主半段的自测脚本（不依赖 Harness 运行时）。
+ *
+ * 用最小的假 ctx 驱动真实的 store / crypto / access / routes 代码，覆盖：
+ *   - keyfile 与 passphrase 两种密钥箱的创建、解锁、上锁、迁移；
+ *   - ask / auto / deny 三种权限的判定路径；
+ *   - 排队批准 → 授权 → 读取 → 计数授权耗尽；
+ *   - 面板 HTTP 接口的围栏与主要端点。
+ *
+ * 运行方式（Node 22+）：
+ *   node test/host.test.js
+ *
+ * 这里只验证「不依赖 Harness 的部分」；工具注册与 UI 渲染在真实安装后另验。
+ */
+import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+import { Vault } from '../lib/crypto.js'
+import { SecretStore } from '../lib/store.js'
+import { decideRead } from '../lib/access.js'
+import { handlePanelRequest } from '../lib/routes.js'
+
+/** 每个用例一个临时目录，结束后删除。 */
+const roots = []
+function tempRoot() {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'dsh-sign-test-'))
+  roots.push(dir)
+  return dir
+}
+
+/** 日志静音，避免测试输出噪声。 */
+const logger = { warn() {}, info() {}, debug() {} }
+
+/** 组装一套 store + 假 ctx。 */
+function makeStore(options = {}) {
+  const dir = options.dir ?? tempRoot()
+  const vault = new Vault({ dir, protection: options.protection ?? 'keyfile', logger })
+  if (vault.status === 'empty' && options.protection !== 'passphrase') vault.provision()
+  if (options.passphrase !== undefined) vault.provision({ passphrase: options.passphrase })
+  const config = {
+    defaultPolicy: 'ask',
+    maxEntries: 500,
+    auditLimit: 400,
+    requestTtlMs: 15 * 60_000,
+    // 面板页脚会读这些字段，测试里与 index.js 的投影保持一致。
+    protection: vault.protection,
+    allowAgentDelete: false,
+    directory: dir,
+    ...options.config,
+  }
+  const store = new SecretStore({ vault, config, logger })
+  const ctx = {
+    logger,
+    counter: 0,
+    services: options.services ?? {},
+    get(name) {
+      return this.services[name]
+    },
+  }
+  return { dir, vault, store, config, ctx }
+}
+
+let failures = 0
+async function test(name, body) {
+  try {
+    await body()
+    console.log(`  ok   ${name}`)
+  } catch (error) {
+    failures += 1
+    console.error(`  FAIL ${name}`)
+    console.error(`       ${error instanceof Error ? error.stack : String(error)}`)
+  }
+}
+
+/* ------------------------------------------------------------- 加密与文件 */
+
+await test('keyfile 模式的密钥箱文件权限为 0600，且内容里没有明文', () => {
+  const { dir, store, vault } = makeStore()
+  store.saveEntry({ name: 'pre5 MySQL', secret: 'cybertron@2023', policy: 'auto' }, 'user')
+  const raw = readFileSync(path.join(dir, 'vault.json'), 'utf8')
+  assert.equal(raw.includes('cybertron@2023'), false, 'vault.json 不应含明文')
+  assert.match(raw, /"algorithm": "aes-256-gcm"/)
+  const mode = statSync(path.join(dir, 'vault.json')).mode & 0o777
+  assert.equal(mode, 0o600)
+  // 目录里第二个文件是数据密钥，同样不应是明文载荷。
+  const key = readFileSync(vault.keyPath, 'utf8').trim()
+  assert.equal(Buffer.from(key, 'base64').length, 32)
+})
+
+await test('密文被篡改时解密抛出而不是返回垃圾', () => {
+  const { dir, store, vault } = makeStore()
+  store.saveEntry({ name: 'a', secret: 'value-1' }, 'user')
+  const file = path.join(dir, 'vault.json')
+  const descriptor = JSON.parse(readFileSync(file, 'utf8'))
+  // 翻转密文中的一个字节。
+  const bytes = Buffer.from(descriptor.payload.data, 'base64')
+  bytes[0] = bytes[0] ^ 0xff
+  descriptor.payload.data = bytes.toString('base64')
+  writeFileSync(file, JSON.stringify(descriptor))
+  const reopened = new Vault({ dir, protection: 'keyfile', logger })
+  assert.throws(() => reopened.read())
+  // 旧实例仍持有正确的内存密钥，但磁盘已被改，读也会失败。
+  assert.throws(() => vault.read())
+})
+
+await test('passphrase 模式锁定时不可读，解锁后可读，上锁后又不可读', () => {
+  const { vault, store } = makeStore({ protection: 'passphrase', passphrase: 'correct horse' })
+  store.saveEntry({ name: 'prod token', secret: 'tok-123456789', policy: 'auto' }, 'user')
+  vault.lock()
+  assert.equal(vault.locked, true)
+  assert.throws(() => store.listEntries(), /锁定/)
+  assert.throws(() => vault.unlock('wrong'), /不正确/)
+  vault.unlock('correct horse')
+  assert.equal(vault.locked, false)
+  assert.equal(store.listEntries().length, 1)
+})
+
+await test('keyfile 迁移成 passphrase 后删掉磁盘密钥文件', () => {
+  const { vault, store, dir } = makeStore()
+  store.saveEntry({ name: 'k', secret: 'v' }, 'user')
+  vault.provision({ passphrase: 'secret-pass' })
+  assert.equal(vault.protection, 'passphrase')
+  assert.throws(() => statSync(path.join(dir, 'vault.key')))
+  vault.lock()
+  vault.unlock('secret-pass')
+  assert.equal(store.listEntries()[0].name, 'k')
+})
+
+/* --------------------------------------------------------------- 权限判定 */
+
+await test('auto 直接放行，ask 走排队，deny 永久拒绝', async () => {
+  const { store, ctx } = makeStore()
+  const auto = store.saveEntry({ name: 'auto one', secret: 'a', policy: 'auto' }, 'user')
+  const ask = store.saveEntry({ name: 'ask one', secret: 'b', policy: 'ask' }, 'user')
+  const deny = store.saveEntry({ name: 'deny one', secret: 'c', policy: 'deny' }, 'user')
+
+  const autoVerdict = await decideRead({ store, ctx, entry: store.rawEntry(auto.id), sessionId: 's1' })
+  assert.equal(autoVerdict.decision, 'allowed')
+
+  const askVerdict = await decideRead({ store, ctx, entry: store.rawEntry(ask.id), sessionId: 's1' })
+  assert.equal(askVerdict.decision, 'pending', '没有交互面时必须排队')
+  assert.equal(store.listRequests().length, 1)
+
+  const denyVerdict = await decideRead({ store, ctx, entry: store.rawEntry(deny.id), sessionId: 's1' })
+  assert.equal(denyVerdict.decision, 'denied')
+  assert.equal(store.listRequests().length, 1, 'deny 不排队')
+})
+
+await test('排队批准后 ask 条目可读，撤销后再次排队', async () => {
+  const { store, ctx } = makeStore()
+  const entry = store.saveEntry({ name: 'db', secret: 'pw', policy: 'ask' }, 'user')
+  const first = await decideRead({ store, ctx, entry: store.rawEntry(entry.id), sessionId: 's2' })
+  assert.equal(first.decision, 'pending')
+
+  const request = store.listRequests()[0]
+  store.decideRequest(request.id, 'approve', 'user', { expiresAt: Date.now() + 10 * 60_000, remainingUses: 0 })
+
+  const second = await decideRead({ store, ctx, entry: store.rawEntry(entry.id), sessionId: 's2' })
+  assert.equal(second.decision, 'allowed')
+  assert.match(second.via, /^grant:/)
+
+  // 别的 Session 不受影响。
+  const other = await decideRead({ store, ctx, entry: store.rawEntry(entry.id), sessionId: 's3' })
+  assert.equal(other.decision, 'pending')
+
+  store.clearGrant(entry.id, 's2', 'user')
+  const third = await decideRead({ store, ctx, entry: store.rawEntry(entry.id), sessionId: 's2' })
+  assert.equal(third.decision, 'pending')
+})
+
+await test('计数型授权用尽后重新排队', async () => {
+  const { store, ctx } = makeStore()
+  const entry = store.saveEntry({ name: 'limited', secret: 'pw', policy: 'ask' }, 'user')
+  store.setGrant(entry.id, 's4', { expiresAt: 0, remainingUses: 2 }, 'user')
+  assert.equal((await decideRead({ store, ctx, entry: store.rawEntry(entry.id), sessionId: 's4' })).decision, 'allowed')
+  store.consumeGrant(entry.id, 's4')
+  assert.equal((await decideRead({ store, ctx, entry: store.rawEntry(entry.id), sessionId: 's4' })).decision, 'allowed')
+  store.consumeGrant(entry.id, 's4')
+  assert.equal((await decideRead({ store, ctx, entry: store.rawEntry(entry.id), sessionId: 's4' })).decision, 'pending')
+})
+
+await test('过期授权不再生效', async () => {
+  const { store, ctx } = makeStore()
+  const entry = store.saveEntry({ name: 'expiring', secret: 'pw', policy: 'ask' }, 'user')
+  store.setGrant(entry.id, 's5', { expiresAt: Date.now() - 1000, remainingUses: 0 }, 'user')
+  assert.equal((await decideRead({ store, ctx, entry: store.rawEntry(entry.id), sessionId: 's5' })).decision, 'pending')
+})
+
+await test('交互面可用时，一次批准只放行一次', async () => {
+  const asked = []
+  const ctx = {
+    logger,
+    get(name) {
+      if (name !== 'userQuestions') return undefined
+      return {
+        async askTimed(request, callId, timeoutMs) {
+          asked.push({ request, callId, timeoutMs })
+          return { answers: [{ id: 'dsh-sign-approve', selected: ['Allow once'] }] }
+        },
+      }
+    },
+  }
+  const { store } = makeStore()
+  const entry = store.saveEntry({ name: 'prompted', secret: 'pw', policy: 'ask' }, 'user')
+  const exec = { agent: { id: 's6' }, callId: 'call-1', signal: new AbortController().signal }
+  const first = await decideRead({ store, ctx, entry: store.rawEntry(entry.id), sessionId: 's6', exec })
+  assert.equal(first.decision, 'allowed')
+  assert.equal(first.oneShot, true)
+  assert.equal(asked.length, 1)
+  // 单次批准不写授权，因此第二次仍要问。
+  const second = await decideRead({ store, ctx, entry: store.rawEntry(entry.id), sessionId: 's6', exec })
+  assert.equal(second.decision, 'allowed')
+  assert.equal(asked.length, 2)
+})
+
+await test('交互面选 15 分钟时写入限时授权，之后不再询问', async () => {
+  let calls = 0
+  const ctx = {
+    logger,
+    get(name) {
+      if (name !== 'userQuestions') return undefined
+      return {
+        async askTimed() {
+          calls += 1
+          return { answers: [{ id: 'dsh-sign-approve', selected: ['Allow for 15 minutes'] }] }
+        },
+      }
+    },
+  }
+  const { store } = makeStore()
+  const entry = store.saveEntry({ name: 'timed', secret: 'pw', policy: 'ask' }, 'user')
+  const exec = { agent: { id: 's7' }, callId: 'call-2', signal: new AbortController().signal }
+  assert.equal((await decideRead({ store, ctx, entry: store.rawEntry(entry.id), sessionId: 's7', exec })).decision, 'allowed')
+  assert.equal((await decideRead({ store, ctx, entry: store.rawEntry(entry.id), sessionId: 's7', exec })).decision, 'allowed')
+  assert.equal(calls, 1)
+})
+
+await test('交互面选拒绝时不排队', async () => {
+  const ctx = {
+    logger,
+    get() {
+      return { async askTimed() { return { answers: [{ id: 'dsh-sign-approve', selected: ['Deny'] }] } } }
+    },
+  }
+  const { store } = makeStore()
+  const entry = store.saveEntry({ name: 'refused', secret: 'pw', policy: 'ask' }, 'user')
+  const exec = { agent: { id: 's8' }, callId: 'call-3', signal: new AbortController().signal }
+  const verdict = await decideRead({ store, ctx, entry: store.rawEntry(entry.id), sessionId: 's8', exec })
+  assert.equal(verdict.decision, 'denied')
+  assert.equal(store.listRequests().length, 0)
+})
+
+/* ------------------------------------------------------------- 写入与审计 */
+
+await test('更新时省略 secret 保留原值，且不改权限', () => {
+  const { store } = makeStore()
+  const entry = store.saveEntry({ name: 'keep', secret: 'original', policy: 'ask' }, 'agent')
+  const updated = store.saveEntry({ id: entry.id, name: 'keep renamed', note: '环境：pre5' }, 'agent')
+  assert.equal(updated.name, 'keep renamed')
+  assert.equal(updated.policy, 'ask')
+  const raw = store.rawEntry(entry.id)
+  assert.equal(raw.secret, 'original')
+  assert.equal(raw.note, '环境：pre5')
+})
+
+await test('更新时显式携带 policy 会被接受（人改权限走这条）', () => {
+  const { store } = makeStore()
+  const entry = store.saveEntry({ name: 'p', secret: 'v', policy: 'ask' }, 'user')
+  const updated = store.saveEntry({ id: entry.id, name: 'p', policy: 'auto' }, 'user')
+  assert.equal(updated.policy, 'auto')
+})
+
+await test('审计记录了读取、批准与拒绝', async () => {
+  const { store, ctx } = makeStore()
+  const allowed = store.saveEntry({ name: 'audit-auto', secret: 'auto-plaintext-value', policy: 'auto' }, 'agent')
+  const denied = store.saveEntry({ name: 'audit-deny', secret: 'denied-plaintext-value', policy: 'deny' }, 'agent')
+  await decideRead({ store, ctx, entry: store.rawEntry(allowed.id), sessionId: 's9' })
+  await decideRead({ store, ctx, entry: store.rawEntry(denied.id), sessionId: 's9' })
+  store.markUsed(allowed.id, 'agent', 's9')
+  const rows = store.listAudit(50)
+  const actions = rows.map((row) => row.action)
+  assert.ok(actions.includes('entry.create'))
+  assert.ok(actions.includes('secret.read'))
+  assert.ok(rows.some((row) => row.status === 'denied'))
+  // 审计里不应出现明文密钥值。
+  const serialized = JSON.stringify(rows)
+  assert.equal(serialized.includes('auto-plaintext-value'), false)
+  assert.equal(serialized.includes('denied-plaintext-value'), false)
+})
+
+await test('条目里存的环境变量按变量名归一化，非法名被拒绝', () => {
+  const { store } = makeStore()
+  assert.throws(
+    () => store.saveEntry({ name: 'bad env', env: { '1BAD': 'x' } }, 'user'),
+    /环境变量名/,
+  )
+  const entry = store.saveEntry({ name: 'env ok', env: { DB_HOST: '10.0.0.1', DB_PASS: 'p' } }, 'user')
+  assert.deepEqual(store.rawEntry(entry.id).env, { DB_HOST: '10.0.0.1', DB_PASS: 'p' })
+})
+
+await test('条目名重复时 find 报 ambiguous，精确名唯一命中', () => {
+  const { store } = makeStore()
+  store.saveEntry({ name: 'pre5 MySQL', secret: 'a' }, 'user')
+  store.saveEntry({ name: 'pre5 MySQL 2', secret: 'b' }, 'user')
+  assert.equal(store.find('pre5 MySQL').entry.name, 'pre5 MySQL')
+  assert.equal(store.find('pre5 My').error, 'ambiguous')
+  assert.equal(store.find('nothing here').error, 'not_found')
+})
+
+/* ------------------------------------------------------------ 面板路由 */
+
+/** 造一个能通过围栏的假请求。 */
+function fakeRequest({ method = 'GET', path: routePath = '/api/dsh-sign/status', body, origin, site = 'same-origin' }) {
+  const listeners = new Map()
+  const req = {
+    method,
+    url: routePath,
+    headers: { host: '127.0.0.1:50981', ...(origin === undefined ? {} : { origin }), 'sec-fetch-site': site },
+    socket: { remoteAddress: '127.0.0.1' },
+    on(event, handler) {
+      listeners.set(event, handler)
+      return this
+    },
+    destroy() {},
+  }
+  // 模拟一次 end 事件。
+  queueMicrotask(() => {
+    if (body !== undefined) {
+      const buffer = Buffer.from(JSON.stringify(body))
+      listeners.get('data')?.(buffer)
+    }
+    listeners.get('end')?.()
+  })
+  return req
+}
+
+/** 造一个收集响应的假 res。 */
+function fakeResponse() {
+  return {
+    statusCode: 200,
+    headers: {},
+    payload: undefined,
+    headersSent: false,
+    setHeader(name, value) {
+      this.headers[name] = value
+    },
+    writeHead(status, headers) {
+      this.statusCode = status
+      this.headers = { ...this.headers, ...headers }
+      this.headersSent = true
+    },
+    end(chunk) {
+      this.payload = chunk === undefined ? undefined : JSON.parse(chunk)
+      this.headersSent = true
+    },
+  }
+}
+
+/** 调一次接口；`readConnection` 用于模拟宿主连接服务的判定。 */
+async function call(service, options) {
+  const res = fakeResponse()
+  await handlePanelRequest({
+    req: fakeRequest(options),
+    res,
+    service,
+    prefix: '/api/dsh-sign',
+    ...(options.readConnection === undefined ? {} : { readConnection: options.readConnection }),
+  })
+  return res
+}
+
+/** 组装面板需要的 service 门面（与 index.js 的形状一致，去掉定时器）。 */
+function makeService(options = {}) {
+  const { vault, store, config } = makeStore(options)
+  const service = {
+    config,
+    vault,
+    store,
+    saveSecret: (input, actor) => store.saveEntry(input, actor),
+    unlock(passphrase) {
+      try {
+        vault.unlock(passphrase)
+        return { ok: true, status: store.status() }
+      } catch (error) {
+        return { ok: false, status: store.status(), message: error.message }
+      }
+    },
+    lock: () => ({ ok: true, status: store.status() }),
+    provision: (passphrase) => {
+      vault.provision({ passphrase })
+      return { ok: true, status: store.status() }
+    },
+    revealForHuman(id, passphrase) {
+      if (vault.locked) return { ok: false, code: 'locked', message: '密钥箱已锁定。' }
+      const entry = store.rawEntry(id)
+      if (entry === undefined) return { ok: false, code: 'missing', message: '该条目已不存在。' }
+      if (entry.policy === 'deny' && vault.protection === 'passphrase') {
+        if (typeof passphrase !== 'string' || passphrase === '') {
+          return { ok: false, code: 'passphrase-required', name: entry.name }
+        }
+        if (!vault.verify(passphrase)) return { ok: false, code: 'passphrase-wrong', message: '口令不正确。' }
+      }
+      store.markUsed(entry.id, 'user', 'panel')
+      return {
+        ok: true,
+        entry: {
+          id: entry.id,
+          name: entry.name,
+          kind: entry.kind,
+          ...(entry.secret === undefined ? {} : { secret: entry.secret }),
+          ...(entry.env === undefined ? {} : { env: { ...entry.env } }),
+        },
+      }
+    },
+  }
+  return service
+}
+
+await test('面板 /status 返回条目数与保护模式', async () => {
+  const service = makeService()
+  service.store.saveEntry({ name: 'x', secret: 'v' }, 'user')
+  const res = await call(service, { path: '/api/dsh-sign/status' })
+  assert.equal(res.statusCode, 200)
+  assert.equal(res.payload.entryCount, 1)
+  assert.equal(res.payload.config.protection, 'keyfile')
+})
+
+await test('面板 /entries 只给掩码，不含明文', async () => {
+  const service = makeService()
+  service.store.saveEntry({ name: 'masked', secret: 'sup3rsecretvalue' }, 'user')
+  const res = await call(service, { path: '/api/dsh-sign/entries' })
+  const text = JSON.stringify(res.payload)
+  assert.equal(text.includes('sup3rsecretvalue'), false)
+  assert.ok(text.includes('secretPreview'))
+})
+
+await test('面板 reveal 返回明文（这是人的动作）', async () => {
+  const service = makeService()
+  const entry = service.store.saveEntry({ name: 'reveal me', secret: 'plain-value', policy: 'auto' }, 'user')
+  const res = await call(service, {
+    method: 'POST',
+    path: '/api/dsh-sign/entry/reveal',
+    body: { id: entry.id },
+  })
+  assert.equal(res.statusCode, 200)
+  assert.equal(res.payload.entry.secret, 'plain-value')
+})
+
+await test('passphrase 模式下 deny 条目查看要口令', async () => {
+  const service = makeService({ protection: 'passphrase', passphrase: 'pp' })
+  const entry = service.store.saveEntry({ name: 'deny me', secret: 'hidden', policy: 'deny' }, 'user')
+  const noPass = await call(service, { method: 'POST', path: '/api/dsh-sign/entry/reveal', body: { id: entry.id } })
+  assert.equal(noPass.statusCode, 400)
+  assert.equal(noPass.payload.code, 'passphrase-required')
+  const wrong = await call(service, {
+    method: 'POST',
+    path: '/api/dsh-sign/entry/reveal',
+    body: { id: entry.id, passphrase: 'nope' },
+  })
+  assert.equal(wrong.statusCode, 403)
+  const right = await call(service, {
+    method: 'POST',
+    path: '/api/dsh-sign/entry/reveal',
+    body: { id: entry.id, passphrase: 'pp' },
+  })
+  assert.equal(right.statusCode, 200)
+  assert.equal(right.payload.entry.secret, 'hidden')
+})
+
+await test('面板批准排队申请后条目对 agent 可读', async () => {
+  const service = makeService()
+  const entry = service.store.saveEntry({ name: 'queued', secret: 'q', policy: 'ask' }, 'user')
+  service.store.requestAccess(service.store.rawEntry(entry.id), 'session-x', '排查 pre5 连接')
+  const request = service.store.listRequests()[0]
+  const res = await call(service, {
+    method: 'POST',
+    path: '/api/dsh-sign/request/decide',
+    body: { requestId: request.id, decision: 'approve', minutes: 10 },
+  })
+  assert.equal(res.statusCode, 200)
+  assert.equal(res.payload.status, 'approved')
+  const verdict = await decideRead({
+    store: service.store,
+    ctx: { logger, get: () => undefined },
+    entry: service.store.rawEntry(entry.id),
+    sessionId: 'session-x',
+  })
+  assert.equal(verdict.decision, 'allowed')
+})
+
+await test('改权限只改权限，不动密钥与其他字段', async () => {
+  const service = makeService()
+  const entry = service.store.saveEntry(
+    { name: 'policy target', secret: 'keep-me', policy: 'ask', note: '备注', username: 'root' },
+    'user',
+  )
+  const res = await call(service, {
+    method: 'POST',
+    path: '/api/dsh-sign/entry/policy',
+    body: { id: entry.id, policy: 'auto' },
+  })
+  assert.equal(res.statusCode, 200)
+  const raw = service.store.rawEntry(entry.id)
+  assert.equal(raw.policy, 'auto')
+  assert.equal(raw.secret, 'keep-me')
+  assert.equal(raw.note, '备注')
+  assert.equal(raw.username, 'root')
+})
+
+await test('宿主判定为放行时，非回环请求也接受', async () => {
+  const service = makeService()
+  const res = fakeResponse()
+  const req = fakeRequest({ path: '/api/dsh-sign/status' })
+  // 模拟通过反向代理访问：对端是代理地址，但宿主信任该 authority 且 cookie 已通过。
+  req.socket.remoteAddress = '10.0.0.9'
+  req.headers['sec-fetch-site'] = 'cross-site'
+  await handlePanelRequest({
+    req,
+    res,
+    service,
+    prefix: '/api/dsh-sign',
+    readConnection: () => ({ requestRejection: () => undefined }),
+  })
+  assert.equal(res.statusCode, 200)
+  assert.equal(res.payload.entryCount, 0)
+})
+
+await test('宿主判定 401 时返回 401，不再走本地围栏', async () => {
+  const service = makeService()
+  const res = fakeResponse()
+  const req = fakeRequest({ path: '/api/dsh-sign/status' })
+  await handlePanelRequest({
+    req,
+    res,
+    service,
+    prefix: '/api/dsh-sign',
+    readConnection: () => ({ requestRejection: () => 401 }),
+  })
+  assert.equal(res.statusCode, 401)
+  assert.equal(res.payload.code, 'BROWSER_SESSION')
+})
+
+await test('宿主判定服务缺失或抛错时回落到仅回环', async () => {
+  const service = makeService()
+  // 缺失服务：非回环被拒。
+  const missing = fakeResponse()
+  const external = fakeRequest({ path: '/api/dsh-sign/status' })
+  external.socket.remoteAddress = '10.0.0.9'
+  await handlePanelRequest({
+    req: external,
+    res: missing,
+    service,
+    prefix: '/api/dsh-sign',
+    readConnection: () => {
+      throw new Error('service is not composed')
+    },
+  })
+  assert.equal(missing.statusCode, 403)
+  assert.equal(missing.payload.code, 'LOOPBACK_ONLY')
+
+  // 判定器自身抛错：同样 fail-closed 到仅回环（本机请求仍然放行）。
+  const thrown = fakeResponse()
+  await handlePanelRequest({
+    req: fakeRequest({ path: '/api/dsh-sign/status' }),
+    res: thrown,
+    service,
+    prefix: '/api/dsh-sign',
+    readConnection: () => ({
+      requestRejection() {
+        throw new Error('cookie store unavailable')
+      },
+    }),
+  })
+  assert.equal(thrown.statusCode, 200)
+})
+
+await test('非回环请求被拒', async () => {
+  const service = makeService()
+  const res = fakeResponse()
+  const req = fakeRequest({ path: '/api/dsh-sign/status' })
+  req.socket.remoteAddress = '10.1.2.3'
+  await handlePanelRequest({ req, res, service, prefix: '/api/dsh-sign' })
+  assert.equal(res.statusCode, 403)
+  assert.equal(res.payload.code, 'LOOPBACK_ONLY')
+})
+
+await test('跨站请求被拒', async () => {
+  const service = makeService()
+  const res = fakeResponse()
+  const req = fakeRequest({ path: '/api/dsh-sign/status', site: 'cross-site' })
+  await handlePanelRequest({ req, res, service, prefix: '/api/dsh-sign' })
+  assert.equal(res.statusCode, 403)
+  assert.equal(res.payload.code, 'CROSS_SITE')
+})
+
+await test('不支持的方法返回 405，未知路径返回 404', async () => {
+  const service = makeService()
+  const wrongMethod = await call(service, { method: 'DELETE', path: '/api/dsh-sign/status' })
+  assert.equal(wrongMethod.statusCode, 405)
+  const missing = await call(service, { path: '/api/dsh-sign/nope' })
+  assert.equal(missing.statusCode, 404)
+})
+
+/* ----------------------------------------------------------------- 收尾 */
+
+for (const dir of roots) {
+  try {
+    rmSync(dir, { recursive: true, force: true })
+  } catch {
+    // 临时目录清理失败不影响结论。
+  }
+}
+
+if (failures > 0) {
+  console.error(`\n${failures} 个用例失败`)
+  process.exitCode = 1
+} else {
+  console.log('\n全部用例通过')
+}

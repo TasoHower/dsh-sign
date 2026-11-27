@@ -1,0 +1,23 @@
+# dsh-sign bundle patch：把这个双半段插件插进 profile 的 Loader 树。
+#
+# 行 id 必须与 index.js 的 `export const name` 一致（dsh-sign），
+# 否则 Loader 里出现的行名与插件自报名不符，日志会难以对照。
+#
+# 配置项（都可省略，省略即用括号里的默认值）：
+#   directory:           密钥箱目录（$DSH_HOME/dsh-sign）
+#   protection:          keyfile | passphrase（keyfile）
+#   defaultPolicy:       auto | ask | deny（ask）
+#   allowAgentDelete:    是否允许 agent 删除条目（false）
+#   maxEntries:          条目上限（500）
+#   auditLimit:          审计保留条数（800）
+#   inlineApprovalTtlMs: 对话内审批等待上限毫秒数（120000）
+#   requestTtlMs:        面板排队申请的有效期毫秒数（900000）
+#   lockIdleMinutes:     passphrase 模式空闲自动上锁分钟数，0 关闭（0）
+#   promptNote:          是否向系统提示词加一段使用说明（true）
+- insert:
+    - id: dsh-sign
+      name: dsh-sign
+      config:
+        protection: keyfile
+        defaultPolicy: ask
+        allowAgentDelete: false
