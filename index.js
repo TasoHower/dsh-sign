@@ -36,6 +36,7 @@ import { BACKEND_LABELS, createKeychain } from './lib/keychain.js'
 import { SecretStore, POLICIES } from './lib/store.js'
 import { registerSecretTools } from './lib/tools.js'
 import { handlePanelRequest } from './lib/routes.js'
+import { describeAuthFailure, verifyWithSystem } from './lib/sysauth.js'
 import { clampInt, describeError, expandHome, flag, oneOf, resolveDshHome, text } from './lib/util.js'
 
 /** 稳定的插件名；bundle patch 的行 id 与它一致。 */
@@ -69,6 +70,12 @@ function resolveConfig(raw) {
     requestTtlMs: clampInt(config.requestTtlMs, 15 * 60_000, 60_000, 24 * 3600_000),
     lockIdleMinutes: clampInt(config.lockIdleMinutes, 0, 0, 24 * 60),
     promptNote: flag(config.promptNote, true),
+    // 系统级身份确认的口径：
+    //   'deny'  只有查看 deny 条目、以及批准 agent 的申请时才要（默认）
+    //   'all'   任何一次查看明文都要
+    //   'off'   完全不弹（沙箱/无头环境用；面板会如实标注）
+    systemAuth:
+      oneOf(text(config.systemAuth), ['deny', 'all', 'off'], 'deny'),
   }
 }
 
@@ -153,10 +160,46 @@ export function apply(ctx, rawConfig) {
 
   /* ------------------------------------------------- 工具与面板共用的服务 */
 
+  /**
+   * 系统级身份确认：所有「人要看明文 / 人要批准 agent」的动作都先过这里。
+   *
+   * 判定顺序写在一处，避免两条路径各写一套：
+   *   - `systemAuth: 'off'`（或无头/非 macOS）→ 直接放行，并把这件事记进审计，
+   *     因为「没有第二因素」本身就是需要留痕的事实；
+   *   - 否则弹系统认证（Touch ID / Apple Watch / 登录密码），拿到明确成功才放行；
+   *   - 拒绝、超时、无从弹起，一律拒绝。
+   */
+  const confirmHuman = async (purpose, options = {}) => {
+    if (config.systemAuth === 'off') {
+      store.record({ action: 'sysauth.skipped', actor: 'user', status: 'ok', detail: `systemAuth=off：${purpose}` })
+      return { ok: true, code: 'skipped' }
+    }
+    if (process.platform !== 'darwin') {
+      // 其它平台暂时没有等价实现：如实记录并放行，而不是假装验证过了。
+      store.record({
+        action: 'sysauth.unavailable',
+        actor: 'user',
+        status: 'ok',
+        detail: `平台 ${process.platform} 暂不支持系统认证：${purpose}`,
+      })
+      return { ok: true, code: 'unsupported' }
+    }
+    const result = await verifyWithSystem({ reason: purpose, logger: ctx.logger })
+    store.record({
+      action: result.ok ? 'sysauth.pass' : 'sysauth.fail',
+      actor: 'user',
+      status: result.ok ? 'ok' : 'denied',
+      detail: result.ok ? purpose : `${purpose}（${result.code}）`,
+    })
+    if (result.ok) return result
+    return { ok: false, code: result.code, message: describeAuthFailure(result) }
+  }
+
   const service = {
     config,
     vault,
     store,
+    confirmHuman,
     /** 两个入口都走这里；工具路径对新条目强制 ask。 */
     saveSecret(input, actor) {
       touchIdle()
@@ -198,13 +241,25 @@ export function apply(ctx, rawConfig) {
       }
     },
     /**
-     * 供人查看一个条目。`deny` 在口令模式下要再验一次口令——这是唯一让
-     * 「连 agent 也读不到」成立的机制，所以复用它而不是另设开关。
+     * 供人查看一个条目。
+     *
+     * 两道叠加的门，按危险程度触发：
+     *   1. `deny` 条目要看明文 → 先过口令（如果启用了），再过系统认证；
+     *   2. `systemAuth: 'all'` → 任何明文查看都要系统认证。
+     * 口令与系统认证解决的是不同的问题：口令是「agent 不知道的那个字符串」，
+     * 系统认证是「此刻坐在机器前的是不是本人」。都不做的话，一次误点就够了。
      */
-    revealForHuman(id, passphrase) {
+    async revealForHuman(id, passphrase) {
       if (vault.locked) return { ok: false, code: 'locked', message: '密钥箱已锁定。' }
       const entry = store.rawEntry(id)
       if (entry === undefined) return { ok: false, code: 'missing', message: '该条目已不存在。' }
+      const needsAuth = entry.policy === 'deny' || config.systemAuth === 'all'
+      if (needsAuth) {
+        const confirmed = await confirmHuman(`查看密钥「${entry.name}」`)
+        if (confirmed.ok !== true) {
+          return { ok: false, code: 'auth-required', message: confirmed.message ?? '需要系统认证' }
+        }
+      }
       // deny 条目在启用了口令时要求再验一次口令：钥匙串私钥 agent 也能拿，
       // 口令它没有，这是「连 agent 也读不到」唯一站得住的机制。
       if (entry.policy === 'deny' && vault.descriptor?.passphraseWrap !== undefined) {

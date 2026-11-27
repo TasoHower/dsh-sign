@@ -519,6 +519,8 @@ async function makeService(options = {}) {
     vault,
     store,
     saveSecret: (input, actor) => store.saveEntry(input, actor),
+    // 测试里不弹真实系统认证框：默认放行，个别用例显式传拒绝。
+    confirmHuman: options.confirmHuman ?? (async () => ({ ok: true, code: 'skipped' })),
     unlock(passphrase) {
       try {
         vault.unlockWithPassphrase(passphrase)
@@ -545,7 +547,7 @@ async function makeService(options = {}) {
         return { ok: false, status: store.status(), message: error.message }
       }
     },
-    revealForHuman(id, passphrase) {
+    async revealForHuman(id, passphrase) {
       if (vault.locked) return { ok: false, code: 'locked', message: '密钥箱已锁定。' }
       const entry = store.rawEntry(id)
       if (entry === undefined) return { ok: false, code: 'missing', message: '该条目已不存在。' }
@@ -554,6 +556,13 @@ async function makeService(options = {}) {
           return { ok: false, code: 'passphrase-required', name: entry.name }
         }
         if (!vault.verifyPassphrase(passphrase)) return { ok: false, code: 'passphrase-wrong', message: '口令不正确。' }
+      }
+      // 与 index.js 同序：口令之后再过系统认证（systemAuth 为 all 时任何条目都要）。
+      if (entry.policy === 'deny' || config.systemAuth === 'all') {
+        const confirmed = await service.confirmHuman(`查看密钥「${entry.name}」`)
+        if (confirmed.ok !== true) {
+          return { ok: false, code: 'auth-required', message: confirmed.message ?? '需要系统认证' }
+        }
       }
       store.markUsed(entry.id, 'user', 'panel')
       return {
@@ -754,6 +763,130 @@ await test('不支持的方法返回 405，未知路径返回 404', async () => 
   assert.equal(wrongMethod.statusCode, 405)
   const missing = await call(service, { path: '/api/dsh-sign/nope' })
   assert.equal(missing.statusCode, 404)
+})
+
+/* --------------------------------------------------- 系统级身份确认（闸门） */
+
+await test('deny 条目查看要先过系统认证，被拒则不给明文', async () => {
+  const service = await makeService({
+    confirmHuman: async () => ({ ok: false, code: 'denied', message: '系统认证未通过' }),
+  })
+  const entry = service.store.saveEntry({ name: 'prod root', secret: 'top-secret', policy: 'deny' }, 'user')
+  const res = await call(service, { method: 'POST', path: '/api/dsh-sign/entry/reveal', body: { id: entry.id } })
+  assert.equal(res.statusCode, 403)
+  assert.equal(res.payload.code, 'auth-required')
+  assert.equal(JSON.stringify(res.payload).includes('top-secret'), false, '认证没过就不能返回明文')
+})
+
+await test('deny 条目在认证通过后才返回明文', async () => {
+  const service = await makeService({ confirmHuman: async () => ({ ok: true, code: 'ok' }) })
+  const entry = service.store.saveEntry({ name: 'prod root', secret: 'top-secret', policy: 'deny' }, 'user')
+  const res = await call(service, { method: 'POST', path: '/api/dsh-sign/entry/reveal', body: { id: entry.id } })
+  assert.equal(res.statusCode, 200)
+  assert.equal(res.payload.entry.secret, 'top-secret')
+})
+
+await test('auto/ask 条目查看不弹系统认证（日常使用不被拦）', async () => {
+  let calls = 0
+  const service = await makeService({
+    confirmHuman: async () => {
+      calls += 1
+      return { ok: true, code: 'ok' }
+    },
+  })
+  const auto = service.store.saveEntry({ name: 'auto one', secret: 'a', policy: 'auto' }, 'user')
+  const ask = service.store.saveEntry({ name: 'ask one', secret: 'b', policy: 'ask' }, 'user')
+  await call(service, { method: 'POST', path: '/api/dsh-sign/entry/reveal', body: { id: auto.id } })
+  await call(service, { method: 'POST', path: '/api/dsh-sign/entry/reveal', body: { id: ask.id } })
+  assert.equal(calls, 0, '普通条目查看不该每次都要求指纹')
+})
+
+await test('批准 agent 申请要过系统认证；拒绝不弹', async () => {
+  let calls = 0
+  const service = await makeService({
+    confirmHuman: async () => {
+      calls += 1
+      return { ok: false, code: 'denied', message: '系统认证未通过' }
+    },
+  })
+  const entry = service.store.saveEntry({ name: 'db', secret: 'pw', policy: 'ask' }, 'user')
+  service.store.requestAccess(service.store.rawEntry(entry.id), 'session-x', '排查')
+  const request = service.store.listRequests()[0]
+
+  // 拒绝：不需要认证，直接生效。
+  const denied = await call(service, {
+    method: 'POST',
+    path: '/api/dsh-sign/request/decide',
+    body: { requestId: request.id, decision: 'deny' },
+  })
+  assert.equal(denied.statusCode, 200)
+  assert.equal(calls, 0, '拒绝不该弹系统认证')
+
+  // 重新排一条，批准：认证不过就拒绝。
+  service.store.requestAccess(service.store.rawEntry(entry.id), 'session-y', '再排查')
+  const pending = service.store.listRequests()[0]
+  const approved = await call(service, {
+    method: 'POST',
+    path: '/api/dsh-sign/request/decide',
+    body: { requestId: pending.id, decision: 'approve', minutes: 10 },
+  })
+  assert.equal(approved.statusCode, 403)
+  assert.equal(calls, 1)
+  // 申请仍然在队列里，没被误消费。
+  assert.equal(service.store.listRequests().length, 1)
+})
+
+await test('对话内点「允许」之后还要再过系统认证，被拒则不放行', async () => {
+  const { store, ctx } = await makeStore()
+  const entry = store.saveEntry({ name: 'prompted', secret: 'v', policy: 'ask' }, 'user')
+  const exec = { agent: { id: 's1' }, callId: 'call-1', signal: new AbortController().signal }
+  // 交互面回答「允许一次」，但系统认证拒绝。
+  const ctxWithQuestions = {
+    ...ctx,
+    get(name) {
+      if (name !== 'userQuestions') return undefined
+      return {
+        async askTimed() {
+          return { answers: [{ id: 'dsh-sign-approve', selected: ['Allow once'] }] }
+        },
+      }
+    },
+  }
+  const verdict = await decideRead({
+    store,
+    ctx: ctxWithQuestions,
+    entry: store.rawEntry(entry.id),
+    sessionId: 's1',
+    exec,
+    confirm: async () => ({ ok: false, code: 'denied', message: '系统认证未通过' }),
+  })
+  assert.equal(verdict.decision, 'denied')
+})
+
+await test('系统认证缺席时不拦（非 macOS 上如实记录而不是假装验证）', async () => {
+  const { store, ctx } = await makeStore()
+  const entry = store.saveEntry({ name: 'plain', secret: 'v', policy: 'ask' }, 'user')
+  const exec = { agent: { id: 's2' }, callId: 'call-2', signal: new AbortController().signal }
+  const ctxWithQuestions = {
+    ...ctx,
+    get(name) {
+      if (name !== 'userQuestions') return undefined
+      return {
+        async askTimed() {
+          return { answers: [{ id: 'dsh-sign-approve', selected: ['Allow once'] }] }
+        },
+      }
+    },
+  }
+  // 没有传 confirm：闸门只管交互面，不应该因为「没有系统认证」而拒绝。
+  const verdict = await decideRead({
+    store,
+    ctx: ctxWithQuestions,
+    entry: store.rawEntry(entry.id),
+    sessionId: 's2',
+    exec,
+  })
+  assert.equal(verdict.decision, 'allowed')
 })
 
 /* ------------------------------------------------- 系统钥匙串后端（仅本机） */

@@ -440,6 +440,49 @@ await test('删除按钮仍在条目行，且点了会先确认', async () => {
   assert.equal(remove.className.includes('danger'), true)
 })
 
+await test('等待系统验证时给出可见提示，而不是让界面静默', async () => {
+  const { tree } = await renderPanel()
+  const text = textOf(tree)
+  // 首屏没有待验证动作，不该出现「等待系统验证」。
+  assert.equal(text.includes('auth.pending'), false)
+})
+
+await test('待授权卡片的批准按钮旁写明会触发系统验证', async () => {
+  const fetchImpl = makeFetch([
+    ['/status', STATUS],
+    ['/entries', ENTRIES],
+    [
+      '/requests',
+      {
+        requests: [
+          {
+            id: 'req_1',
+            entryId: 'sec_1',
+            entryName: 'pre5 MySQL',
+            sessionId: 'session-abc',
+            reason: '排查 pre5 连接',
+            createdAt: 1,
+            expiresAt: 9e12,
+            status: 'pending',
+          },
+        ],
+      },
+    ],
+    ['/audit', { rows: [] }],
+  ])
+  const client = loadClient(fetchImpl)
+  const panel = panelOf(client.factory)
+  let tree = await client.renderer.render(panel.Component, panel.props)
+  // 切到「待授权」标签页。
+  const requestsTab = buttons(tree).find((b) => b.text.includes('tab.requests'))
+  assert.ok(requestsTab !== undefined, '应有待授权标签页')
+  requestsTab.node.props.onClick()
+  const reopened = panelOf(client.factory)
+  tree = await client.renderer.render(reopened.Component, reopened.props)
+  const text = textOf(tree)
+  assert.ok(text.includes('auth.approveHint'), `批准旁应说明会触发系统验证，实际：${text.slice(0, 200)}`)
+})
+
 /* ----------------------------------------------------------------- 收尾 */
 
 if (failures > 0) {

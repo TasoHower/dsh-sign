@@ -46,6 +46,12 @@ window.__ModuleLoader__.load({
       'protection.file-fallback': '私钥回落为本地文件',
       'status.algorithm': 'X25519 · HKDF-SHA256 · AES-256-GCM',
       'action.keyring': '从钥匙串解锁',
+      'auth.title': '系统验证',
+      'auth.detail': '查看这类密钥需要先由 macOS 确认是你本人（Touch ID 或登录密码）。',
+      'auth.pending': '等待系统验证…',
+      'auth.failed': '系统验证未通过',
+      'auth.retry': '再试一次',
+      'auth.approveHint': '批准会触发系统验证',
       'action.lock': '上锁',
       'action.unlock': '解锁',
       'action.relock': '重新上锁',
@@ -140,6 +146,12 @@ window.__ModuleLoader__.load({
       'protection.file-fallback': 'Private key in a local file (fallback)',
       'status.algorithm': 'X25519 · HKDF-SHA256 · AES-256-GCM',
       'action.keyring': 'Unlock with the keychain',
+      'auth.title': 'System verification',
+      'auth.detail': 'macOS confirms it is you (Touch ID or your login password) before a secret like this is shown.',
+      'auth.pending': 'Waiting for system verification…',
+      'auth.failed': 'System verification failed',
+      'auth.retry': 'Try again',
+      'auth.approveHint': 'Approving asks for system verification',
       'action.lock': 'Lock',
       'action.unlock': 'Unlock',
       'action.relock': 'Lock again',
@@ -402,6 +414,8 @@ window.__ModuleLoader__.load({
       const [provisionValue, setProvisionValue] = useState('')
       const [form, setForm] = useState(null)
       const [grantMinutes, setGrantMinutes] = useState('15')
+      // 系统认证是异步且可能持续十几秒的，界面上要说清楚「正在等」。
+      const [authPending, setAuthPending] = useState(false)
       const mounted = useRef(true)
 
       const base = useMemo(() => resolveApiBase(typeof document === 'undefined' ? undefined : document.baseURI), [])
@@ -528,13 +542,25 @@ window.__ModuleLoader__.load({
           setProvisionValue('')
         })
 
+      /**
+       * 查看明文。
+       *
+       * deny 条目会触发系统认证（Touch ID / 登录密码），这一步可能要十几秒，
+       * 所以先置一个「等待中」标志，再在失败时把服务端给的原因原样显示出来
+       * ——不能只说「失败了」，用户需要知道是取消、超时还是设备不支持。
+       */
       const reveal = (entry, pass) =>
         run(async () => {
-          const body = { id: entry.id, ...(pass === undefined ? {} : { passphrase: pass }) }
-          const result = await api(base, '/entry/reveal', { body })
-          setRevealed((previous) => ({ ...previous, [entry.id]: result.entry }))
-          setPassphraseFor(null)
-          setPassphrase('')
+          setAuthPending(true)
+          try {
+            const body = { id: entry.id, ...(pass === undefined ? {} : { passphrase: pass }) }
+            const result = await api(base, '/entry/reveal', { body })
+            setRevealed((previous) => ({ ...previous, [entry.id]: result.entry }))
+            setPassphraseFor(null)
+            setPassphrase('')
+          } finally {
+            setAuthPending(false)
+          }
         })
 
       const hide = (id) =>
@@ -566,13 +592,18 @@ window.__ModuleLoader__.load({
 
       const decide = (request, decision) =>
         run(async () => {
-          await api(base, '/request/decide', {
-            body: {
-              requestId: request.id,
-              decision,
-              minutes: Number(grantMinutes) || 0,
-            },
-          })
+          if (decision === 'approve') setAuthPending(true)
+          try {
+            await api(base, '/request/decide', {
+              body: {
+                requestId: request.id,
+                decision,
+                minutes: Number(grantMinutes) || 0,
+              },
+            })
+          } finally {
+            setAuthPending(false)
+          }
         })
 
       const copy = (value) => {
@@ -791,6 +822,17 @@ window.__ModuleLoader__.load({
           { className: 'dssg-body' },
           unlockCard,
           provisionCard,
+          authPending
+            ? h(
+                'div',
+                { className: 'dssg-card' },
+                h('div', { className: 'dssg-row' },
+                  h('span', { className: 'dssg-dot warn' }),
+                  h('span', { className: 'dssg-name' }, t('auth.pending')),
+                ),
+                h('div', { className: 'dssg-note' }, t('auth.detail')),
+              )
+            : null,
           actionError === null ? null : h('div', { className: 'dssg-error' }, t('error.action').replace('{message}', actionError)),
           content,
           !hasPassphrase && !locked
@@ -999,6 +1041,7 @@ window.__ModuleLoader__.load({
                   { type: 'button', className: 'dssg-btn primary', disabled: busy, onClick: () => decide(request, 'approve') },
                   t('action.approve'),
                 ),
+                h('span', { className: 'dssg-note' }, t('auth.approveHint')),
                 h(
                   'button',
                   { type: 'button', className: 'dssg-btn danger', disabled: busy, onClick: () => decide(request, 'deny') },

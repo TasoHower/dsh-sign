@@ -14,6 +14,10 @@
 #   keychainAccount:        钥匙串条目的 account 名（vault-private-key）
 #   allowKeychainFallback:  钥匙串不可用时是否退回 $DSH_HOME 下的 0600 私钥文件
 #                           （true；回退会写日志并在面板标注，不做无声降级）
+#   systemAuth:             系统级身份确认口径（deny）
+#                             deny = 查看 deny 条目、批准 agent 申请时才要
+#                             all  = 任何一次查看明文都要
+#                             off  = 不弹（沙箱/无头环境；审计会记 sysauth.skipped）
 #   defaultPolicy:          新建条目的默认权限 auto | ask | deny（ask）
 #   allowAgentDelete:       是否允许 agent 删除条目（false）
 #   maxEntries:             条目上限（500）
@@ -28,3 +32,4 @@
       config:
         defaultPolicy: ask
         allowAgentDelete: false
+        systemAuth: deny
