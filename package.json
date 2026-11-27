@@ -23,7 +23,7 @@
     "README.md"
   ],
   "scripts": {
-    "test": "node test/host.test.js"
+    "test": "node test/host.test.js && node test/client.test.js"
   },
   "keywords": [
     "dsh",

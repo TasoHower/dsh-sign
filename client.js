@@ -15,8 +15,14 @@ window.__ModuleLoader__.load({
   id: 'dsh-sign',
   factory: (require) => {
     const React = require('react')
+    const ReactDOM = require('react-dom')
     const h = React.createElement
     const { useCallback, useEffect, useMemo, useRef, useState } = React
+    /** 把弹窗挂到 body 上：面板所在容器可能有 transform/overflow，会把 fixed 困在里面。 */
+    const createPortal =
+      typeof ReactDOM?.createPortal === 'function'
+        ? ReactDOM.createPortal.bind(ReactDOM)
+        : (node) => node
 
     const NS = 'dsh-sign'
     const PANEL_ID = 'dsh-sign'
@@ -57,6 +63,12 @@ window.__ModuleLoader__.load({
       'empty.audit': '还没有审计记录。',
       'action.add': '新增',
       'action.save': '保存',
+      'action.edit': '修改',
+      'action.close': '关闭',
+      'form.title.add': '新增条目',
+      'form.title.edit': '修改条目',
+      'form.hint.edit': '权限请在列表里直接改；留空密钥表示保持原值。',
+      'field.secret.keep': '留空表示保持原值',
       'action.cancel': '取消',
       'action.delete': '删除',
       'action.reveal': '查看',
@@ -145,6 +157,12 @@ window.__ModuleLoader__.load({
       'empty.audit': 'No audit rows yet.',
       'action.add': 'Add',
       'action.save': 'Save',
+      'action.edit': 'Edit',
+      'action.close': 'Close',
+      'form.title.add': 'New entry',
+      'form.title.edit': 'Edit entry',
+      'form.hint.edit': 'Change the policy from the list; leave the secret blank to keep the stored value.',
+      'field.secret.keep': 'Leave blank to keep the stored value',
       'action.cancel': 'Cancel',
       'action.delete': 'Delete',
       'action.reveal': 'Reveal',
@@ -286,6 +304,14 @@ window.__ModuleLoader__.load({
 .dssg-icon-btn{appearance:none;background:none;border:none;padding:0;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;color:var(--dsw-alias-label-secondary);border-radius:6px}
 .dssg-icon-btn:hover{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}
 .dssg-icon-btn.active{color:var(--dsw-alias-brand-primary)}
+.dssg-overlay{position:fixed;inset:0;z-index:1200;display:flex;align-items:flex-start;justify-content:center;padding:48px 16px 24px;background:var(--dsw-alias-bg-base);overflow:auto}@supports (background:color-mix(in srgb,red 50%,transparent)){.dssg-overlay{background:color-mix(in srgb,var(--dsw-alias-bg-base) 78%,transparent);backdrop-filter:blur(2px)}}
+.dssg-dialog{width:min(640px,100%);max-height:calc(100vh - 96px);display:flex;flex-direction:column;border:1px solid var(--dsw-alias-border-l2);border-radius:12px;background:var(--dsw-alias-bg-overlay);box-shadow:0 18px 48px rgba(0,0,0,.28)}
+.dssg-dialog-head{display:flex;align-items:center;gap:12px;padding:14px 18px;border-bottom:1px solid var(--dsw-alias-border-l1)}
+.dssg-dialog-title{font-size:14px;font-weight:600;flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dssg-dialog-body{flex:1 1 auto;overflow:auto;padding:16px 18px;display:flex;flex-direction:column;gap:12px;min-height:0}
+.dssg-dialog-foot{display:flex;gap:8px;justify-content:flex-end;padding:12px 18px;border-top:1px solid var(--dsw-alias-border-l1)}
+.dssg-close{appearance:none;background:none;border:none;padding:4px;cursor:pointer;color:var(--dsw-alias-label-secondary);border-radius:6px;display:inline-flex}
+.dssg-close:hover{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}
 `
 
     /** 键形图标：不依赖任何图标包，也符合「密钥箱」的语义。 */
@@ -309,6 +335,26 @@ window.__ModuleLoader__.load({
         h('path', { d: 'M11.2 11.2 20 20' }),
         h('path', { d: 'M16.4 16.4 19 13.8' }),
         h('path', { d: 'M14 14 16.2 11.8' }),
+      )
+    }
+
+    /** 关闭叉号：内联 SVG，不依赖任何图标包。 */
+    function CloseIcon({ size = 14 }) {
+      return h(
+        'svg',
+        {
+          width: size,
+          height: size,
+          viewBox: '0 0 16 16',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: 1.8,
+          strokeLinecap: 'round',
+          'aria-hidden': true,
+          style: { display: 'block' },
+        },
+        h('path', { d: 'M4 4 12 12' }),
+        h('path', { d: 'M12 4 4 12' }),
       )
     }
 
@@ -366,6 +412,40 @@ window.__ModuleLoader__.load({
           mounted.current = false
         }
       }, [])
+
+      /**
+       * 对话框打开时的全局行为。
+       *
+       * Esc 监听挂在 document 上而不是对话框节点上：焦点可能已经跑到
+       * 对话框外面（比如用户点了浏览器别处），挂在节点上的 keydown 就收不到。
+       * 同时锁住 body 滚动，避免背景跟着滚，关闭时恢复原来的值。
+       */
+      const dialogOpen = form !== null
+      const restoreFocus = useRef(null)
+      useEffect(() => {
+        if (!dialogOpen) return undefined
+        // 记下当前焦点，关闭时还回去。
+        restoreFocus.current = typeof document === 'undefined' ? null : document.activeElement
+        const onKeyDown = (event) => {
+          if (event.key === 'Escape') {
+            event.stopPropagation()
+            setForm(null)
+          }
+        }
+        document.addEventListener('keydown', onKeyDown, true)
+        const previousOverflow = typeof document === 'undefined' ? '' : document.body.style.overflow
+        if (typeof document !== 'undefined') document.body.style.overflow = 'hidden'
+        return () => {
+          document.removeEventListener('keydown', onKeyDown, true)
+          if (typeof document !== 'undefined') document.body.style.overflow = previousOverflow
+          const target = restoreFocus.current
+          restoreFocus.current = null
+          if (target !== null && typeof target.focus === 'function') {
+            // 关闭后把焦点还给触发它的控件，键盘用户不会掉回页面顶部。
+            target.focus()
+          }
+        }
+      }, [dialogOpen])
 
       const refresh = useCallback(async () => {
         try {
@@ -711,13 +791,14 @@ window.__ModuleLoader__.load({
           { className: 'dssg-body' },
           unlockCard,
           provisionCard,
-          form !== null ? renderForm() : null,
           actionError === null ? null : h('div', { className: 'dssg-error' }, t('error.action').replace('{message}', actionError)),
           content,
           !hasPassphrase && !locked
             ? h('div', { className: 'dssg-note' }, t('security.keychain'))
             : null,
         ),
+        // 新增/修改表单是独立窗口：覆盖全屏、可点遮罩关闭、Esc 关闭。
+        form === null ? null : createPortal(renderFormDialog(), document.body),
       )
 
       /* -------- 分页渲染 -------- */
@@ -862,7 +943,7 @@ window.__ModuleLoader__.load({
                   disabled: busy,
                   onClick: () => setForm(formFromEntry(entry)),
                 },
-                t('action.save'),
+                t('action.edit'),
               ),
               h(
                 'button',
@@ -966,26 +1047,86 @@ window.__ModuleLoader__.load({
         )
       }
 
-      function renderForm() {
+      /**
+       * 新增/修改表单：一个真正的模态窗口。
+       *
+       * 三个细节按平台惯例来：
+       *   - 点遮罩关闭（但点对话框本身不关）；
+       *   - Esc 关闭；
+       *   - 打开时把焦点放到第一个输入框，关闭后焦点回到触发它的按钮。
+       * 之所以要 portal 到 body：面板容器可能带 overflow/transform，
+       * 那样 `position: fixed` 会被困在容器里而不是盖住整个窗口。
+       */
+      function renderFormDialog() {
+        const editing = form.id !== undefined
         return h(
           'div',
-          { className: 'dssg-card' },
-          h('div', { className: 'dssg-name' }, form.id === undefined ? t('action.add') : `${t('action.save')} · ${form.name}`),
+          {
+            className: 'dssg-overlay',
+            role: 'presentation',
+            onMouseDown: (event) => {
+              if (event.target === event.currentTarget) setForm(null)
+            },
+          },
           h(
             'div',
-            { className: 'dssg-row' },
+            {
+              className: 'dssg-dialog',
+              role: 'dialog',
+              'aria-modal': 'true',
+              'aria-labelledby': 'dssg-dialog-title',
+              onMouseDown: (event) => event.stopPropagation(),
+            },
+            h(
+              'div',
+              { className: 'dssg-dialog-head' },
+              h('span', { className: 'dssg-dialog-title', id: 'dssg-dialog-title' },
+                editing ? `${t('form.title.edit')} · ${form.name}` : t('form.title.add')),
+              h(
+                'button',
+                { type: 'button', className: 'dssg-close', 'aria-label': t('action.close'), onClick: () => setForm(null) },
+                h(CloseIcon),
+              ),
+            ),
+            h('div', { className: 'dssg-dialog-body' }, ...renderFormFields()),
+            h(
+              'div',
+              { className: 'dssg-dialog-foot' },
+              h('button', { type: 'button', className: 'dssg-btn', onClick: () => setForm(null) }, t('action.cancel')),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dssg-btn primary',
+                  disabled: busy || form.name.trim() === '',
+                  onClick: save,
+                },
+                t('action.save'),
+              ),
+            ),
+          ),
+        )
+      }
+
+      /** 表单字段；新增时才有权限选择（改已有条目的权限走列表里的下拉框）。 */
+      function renderFormFields() {
+        return [
+          h(
+            'div',
+            { key: 'row-1', className: 'dssg-row' },
             h(
               'div',
               { style: { flex: '1 1 220px' } },
               h(Field, { label: t('field.name') }, h('input', {
                 className: 'dssg-input',
                 value: form.name,
+                autoFocus: true,
                 onChange: (event) => setForm({ ...form, name: event.target.value }),
               })),
             ),
             h(
               'div',
-              { style: { flex: '0 0 160px' } },
+              { style: { flex: '0 0 150px' } },
               h(Field, { label: t('field.kind') }, h(
                 'select',
                 {
@@ -1003,7 +1144,7 @@ window.__ModuleLoader__.load({
           ),
           h(
             'div',
-            { className: 'dssg-row' },
+            { key: 'row-2', className: 'dssg-row' },
             h(
               'div',
               { style: { flex: '1 1 200px' } },
@@ -1024,26 +1165,27 @@ window.__ModuleLoader__.load({
             ),
           ),
           h(Field, {
+            key: 'secret',
             label: t('field.secret'),
-            hint: form.id === undefined ? undefined : '留空表示保持原值',
+            hint: form.id === undefined ? undefined : t('field.secret.keep'),
           }, h('input', {
             className: 'dssg-input',
             type: 'password',
             value: form.secret,
             onChange: (event) => setForm({ ...form, secret: event.target.value }),
           })),
-          h(Field, { label: t('field.env') }, h('textarea', {
+          h(Field, { key: 'env', label: t('field.env') }, h('textarea', {
             className: 'dssg-area',
             value: form.env,
             onChange: (event) => setForm({ ...form, env: event.target.value }),
           })),
           h(
             'div',
-            { className: 'dssg-row' },
+            { key: 'row-3', className: 'dssg-row' },
             form.id === undefined
               ? h(
                   'div',
-                  { style: { flex: '0 0 180px' } },
+                  { style: { flex: '0 0 170px' } },
                   h(Field, { label: t('field.policy') }, h(
                     'select',
                     {
@@ -1067,28 +1209,13 @@ window.__ModuleLoader__.load({
               })),
             ),
           ),
-          h(Field, { label: t('field.note') }, h('textarea', {
+          h(Field, { key: 'note', label: t('field.note') }, h('textarea', {
             className: 'dssg-area',
             value: form.note,
             onChange: (event) => setForm({ ...form, note: event.target.value }),
           })),
-          h('div', { className: 'dssg-note' }, t(`policy.${form.policy}.help`)),
-          h(
-            'div',
-            { className: 'dssg-row' },
-            h(
-              'button',
-              {
-                type: 'button',
-                className: 'dssg-btn primary',
-                disabled: busy || form.name.trim() === '',
-                onClick: save,
-              },
-              t('action.save'),
-            ),
-            h('button', { type: 'button', className: 'dssg-btn', onClick: () => setForm(null) }, t('action.cancel')),
-          ),
-        )
+          h('div', { key: 'hint', className: 'dssg-note' }, form.id === undefined ? t(`policy.${form.policy}.help`) : t('form.hint.edit')),
+        ]
       }
     }
 
