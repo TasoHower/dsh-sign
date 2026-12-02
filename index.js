@@ -291,11 +291,24 @@ export function apply(ctx, rawConfig) {
 
   /* --------------------------------------------------------------- 路由 */
 
-  const webServer = ctx.get('webServer')
-  if (webServer !== undefined && typeof webServer.register === 'function') {
-    // 信任判定延迟到请求时读取：apply 阶段 connection 可能还没组合完成。
-    const readConnection = () => ctx.get('connection')
-    ctx.effect(
+  // 信任判定延迟到请求时读取：apply 阶段 connection 可能还没组合完成。
+  const readConnection = () => ctx.get('connection')
+
+  /**
+   * 用 `ctx.inject` 等 webServer 就位，而不是在 apply 里一次性 `ctx.get`。
+   *
+   * 这里曾经踩过一个坑：apply 时如果 webServer 还没组合完成，`ctx.get` 返回
+   * undefined，路由就此永远不注册——插件自己一切正常、工具也在，但面板所有
+   * 请求都 404，而且没有任何线索指向「顺序」。服务组合顺序会随重启变化，
+   * 所以必须用 inject 声明依赖，让注册在服务可用时发生；卸载时由 effect 回收。
+   */
+  ctx.inject(['webServer'], (host) => {
+    const webServer = host.webServer
+    if (webServer === undefined || typeof webServer.register !== 'function') {
+      host.logger?.warn?.('dsh-sign: webServer 服务不可用，Secrets 面板将无法访问宿主')
+      return
+    }
+    host.effect(
       () =>
         webServer.register({
           kind: 'prefix',
@@ -304,9 +317,7 @@ export function apply(ctx, rawConfig) {
         }),
       'dsh-sign: 面板 API 路由',
     )
-  } else {
-    ctx.logger?.warn?.('dsh-sign: 未挂载 ctx.webServer，Secrets 面板将无法访问宿主')
-  }
+  })
 
   /* ------------------------------------------------------------- 提示词 */
 

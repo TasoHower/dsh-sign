@@ -236,13 +236,14 @@ agent 的工具进程（bash、read……）与宿主是同一个 OS 用户，**
 ## 开发
 
 ```bash
-npm test        # 宿主半段 + 浏览器半段 + 市场索引一致性
+npm test        # 宿主 + 浏览器 + 装配 + 市场索引，四套
 ```
 
-三套：`test/host.test.js` 覆盖椭圆曲线加密、钥匙串后端、权限判定、授权、
+四套：`test/host.test.js` 覆盖椭圆曲线加密、钥匙串后端、权限判定、授权、
 面板接口围栏；`test/client.test.js` 用一套最小 React 桩把面板组件真的渲染一遍，
 盯住按钮文案与「表单是独立模态」这类只有看一眼才发现的问题；
-`test/market-index.test.js`：读 `index.json` 并断言它与 `package.json`、
+`test/apply.test.js` 覆盖装配顺序——特别是「webServer 晚于 apply 就位时路由仍要注册」
+（面板 404 的那次事故）；`test/market-index.test.js`：读 `index.json` 并断言它与 `package.json`、
 git HEAD 一致，格式符合 format 1；设置 `DSH_MARKET_INDEX_VALIDATOR` 时会用
 DSH 官方校验器再验一遍。
 
