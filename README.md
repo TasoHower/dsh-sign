@@ -4,6 +4,13 @@
 再按「逐条权限」决定 agent 能不能自己取用。形态像浏览器的密码管理器，但多了一个 Chrome
 不需要考虑的读者——agent 自己。
 
+## 文档
+
+| 文档 | 内容 |
+|---|---|
+| [docs/SECURITY.md](docs/SECURITY.md) | 安全方案：威胁模型、密钥层级、访问控制、系统认证、残余风险清单、加固清单 |
+| [docs/DEVLOG.md](docs/DEVLOG.md) | 开发日志：每个版本的决策与理由、踩过的坑、未决事项 |
+
 ## 它解决什么问题
 
 排查线上问题时，agent 经常需要一串密码：某套环境的 MySQL、某台堡垒机、某个平台的令牌。
@@ -194,7 +201,7 @@ v1（数据密钥直接放在 `vault.key`）会在首次加载时自动升级：
 X25519 密钥对、私钥进钥匙串、重新包裹载荷，然后删掉 `vault.key`。迁移失败会留
 日志并把密钥箱标成锁定，不会半迁移。
 
-## 威胁模型
+## 威胁模型（摘要）
 
 agent 的工具进程（bash、read……）与宿主是同一个 OS 用户，**能读同一个钥匙串条目**。
 所以这套方案买到的是：
@@ -236,16 +243,18 @@ agent 的工具进程（bash、read……）与宿主是同一个 OS 用户，**
 ## 开发
 
 ```bash
-npm test        # 宿主 + 浏览器 + 装配 + 市场索引，四套
+npm test        # 宿主 + 浏览器 + 装配 + 市场索引 + 文档一致性，五套
 ```
 
-四套：`test/host.test.js` 覆盖椭圆曲线加密、钥匙串后端、权限判定、授权、
+五套：`test/host.test.js` 覆盖椭圆曲线加密、钥匙串后端、权限判定、授权、
 面板接口围栏；`test/client.test.js` 用一套最小 React 桩把面板组件真的渲染一遍，
 盯住按钮文案与「表单是独立模态」这类只有看一眼才发现的问题；
 `test/apply.test.js` 覆盖装配顺序——特别是「webServer 晚于 apply 就位时路由仍要注册」
 （面板 404 的那次事故）；`test/market-index.test.js`：读 `index.json` 并断言它与 `package.json`、
 git HEAD 一致，格式符合 format 1；设置 `DSH_MARKET_INDEX_VALIDATOR` 时会用
-DSH 官方校验器再验一遍。
+DSH 官方校验器再验一遍；`test/docs.test.js` 防文档漂移——README 链接有效、
+详情页文档仍是「只有一行图片」、SECURITY.md 里的审计动作名在源码里真实存在、
+DEVLOG.md 引用的提交真实存在。
 
 测试不依赖 Harness 运行时：用最小的假 `ctx` 驱动真实的 store / crypto / access / routes。
 私钥用**内存钥匙串**（接口与真实后端一致），只有一条用例会真的建一个临时钥匙串
