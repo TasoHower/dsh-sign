@@ -8,7 +8,10 @@
 
 | 文档 | 内容 |
 |---|---|
-| [docs/SECURITY.md](docs/SECURITY.md) | 安全方案：威胁模型、密钥层级、访问控制、系统认证、残余风险清单、加固清单 |
+| [docs/SECURITY.md](docs/SECURITY.md) | **当前发布版（v2）**的安全方案：威胁模型、密钥层级、访问控制、系统认证、残余风险清单、加固清单 |
+| [docs/VISION.md](docs/VISION.md) | **未来愿景（不排期、不实现）**：从密钥箱到凭据 Broker——为什么先不做、什么时候才值得做 |
+| [docs/SECURITY_V3.md](docs/SECURITY_V3.md) | 愿景附录 A：v3 协议与安全边界（Capability、Credential Proxy、独立 Broker、SQLite、审计链） |
+| [docs/IMPLEMENTATION_PLAN_V3.md](docs/IMPLEMENTATION_PLAN_V3.md) | 愿景附录 B：v3 落地路线（Phase 0 探针 → Phase 8 可选真隔离，含验收门与回滚） |
 | [docs/DEVLOG.md](docs/DEVLOG.md) | 开发日志：每个版本的决策与理由、踩过的坑、未决事项 |
 
 ## 它解决什么问题

@@ -1,4 +1,9 @@
-# 安全方案
+# 安全方案（v2，当前发布版）
+
+> **状态**：本文描述的是**已发布**的 v2 实现，仍然有效，也是唯一有效的对外口径。
+> 下一版（v3：Capability 授权 + Credential Proxy + 独立 Broker + SQLite）只是**未来愿景，
+> 不排期、不实施**：取舍见 [VISION.md](VISION.md)，协议见 [SECURITY_V3.md](SECURITY_V3.md)，
+> 路线见 [IMPLEMENTATION_PLAN_V3.md](IMPLEMENTATION_PLAN_V3.md)。
 
 这份文档说明 dsh-sign 到底防住了什么、没防住什么，以及每一种保护措施背后的取舍。
 **读它的正确方式**：先看第 1 节的结论，如果你要的保证不在这张表里，那这套方案就不满足你的需求，
