@@ -15,7 +15,6 @@
     "index.js",
     "client.js",
     "lib",
-    "test",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",
@@ -23,7 +22,9 @@
     "README.md"
   ],
   "scripts": {
-    "test": "node test/host.test.js && node test/client.test.js"
+    "test": "node test/host.test.js && node test/client.test.js && node test/market-index.test.js",
+    "market": "node scripts/make-index.mjs",
+    "market:check": "node scripts/make-index.mjs --check"
   },
   "keywords": [
     "dsh",
@@ -50,5 +51,11 @@
         "@deepseek-ai/dsh-client-ui-sidebar"
       ]
     }
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TasoHower/dsh-sign.git"
+  },
+  "homepage": "https://github.com/TasoHower/dsh-sign#readme",
+  "author": "TasoHower"
 }

@@ -35,14 +35,67 @@ dsh-sign 的做法：
 
 ## 安装
 
-插件以 profile bundle 形式安装：
+### 从插件市场（推荐）
+
+本仓库自带一份插件市场索引（`index.json`，format 1），由 jsdelivr 直接托管：
+
+```
+https://cdn.jsdelivr.net/gh/TasoHower/dsh-sign@main/index.json
+```
+
+添加方式：**插件页 →「发现」标签 →「添加索引源」**（已在索引列表里时用「管理索引源…」），
+把上面的 URL 粘进「索引 URL」，点「添加」。之后在「发现」里搜 `密钥箱` 或 `Secrets`，
+点「安装」即可。
+
+索引里的条目指向固定 commit（`source.type: git`），所以装下来的是可复现的某一次提交，
+不是浮动分支。首次添加时 DSH 会提示「索引由第三方提供，只添加你信任的来源」——
+这份索引就是你自己仓库里的，可以放心。
+
+### 从本地目录
 
 ```
 插件页 → 添加插件 → 选择本地目录 → 选中本仓库根目录
 ```
 
-或让 agent 用 `plugin_manager` 的 `install_bundle` 安装。安装后侧边栏会出现一把钥匙图标，
-点开就是「密钥箱」面板。
+或让 agent 用 `plugin_manager` 的 `install_bundle` 安装。
+
+安装后侧边栏会出现一把钥匙图标，点开就是「密钥箱」面板。
+
+## 发布新版本
+
+索引里的 `version`、`publishTimestamp`、`source.commit` 必须与仓库真实状态一致，
+所以**不要手改 `index.json`**，用脚本生成：
+
+```bash
+# 1. 改版本号
+npm version patch --no-git-tag-version
+
+# 2. 重新生成索引（可选地带 DSH 自己的校验器跑一遍）
+DSH_MARKET_INDEX_VALIDATOR=<dsh-plugin-market-index>/lib/index.js npm run market
+
+# 3. 提交并推送
+git add package.json index.json && git commit -m "release: x.y.z" && git push
+```
+
+`npm run market:check` 只读比对，用来发现「改了版本却忘了重新生成索引」——
+建议放进发版前的检查里。
+
+两点注意事项：
+
+- **jsdelivr 有缓存**。`@main` 上的 `index.json` 更新后可能滞后一段时间才生效；
+  急着要立刻可用时，把 DSH 里那条索引改成固定 commit 的 URL
+  （`https://cdn.jsdelivr.net/gh/TasoHower/dsh-sign@<commit>/index.json`）——固定版本的
+  URL 是不可变的，会立即生效。
+- **校验需要在 DSH 运行时里做**。`dsh-plugin-market-index` 装在 `app.asar` 内，
+  纯 `node` 读不了；跑校验时用 `ELECTRON_RUN_AS_NODE=1` 配 DSH 自带的 Electron 可执行文件，
+  或者把该包复制到普通目录再给它路径。
+
+### 关于官方精选市场
+
+DSH 默认配置的那个索引（`dsh-plugin-catalog`）收录的是社区精选列表，条目全是 npm 源。
+要进那里需要：先把包发到 npm（注意 `dsh-sign` 这个名字在 npmjs 上已被他人占用，
+得换名或改用 scope），再向 `awesome-dsh-plugin/awesome-dsh-plugin` 提 PR 加一个
+`data/plugins/<owner>__<repo>.yml`。**自建索引这条路不需要这些**，两条路也可以并行。
 
 ## 使用
 
@@ -183,12 +236,15 @@ agent 的工具进程（bash、read……）与宿主是同一个 OS 用户，**
 ## 开发
 
 ```bash
-npm test        # 宿主半段 + 浏览器半段自测
+npm test        # 宿主半段 + 浏览器半段 + 市场索引一致性
 ```
 
-两套：`test/host.test.js` 覆盖椭圆曲线加密、钥匙串后端、权限判定、授权、
+三套：`test/host.test.js` 覆盖椭圆曲线加密、钥匙串后端、权限判定、授权、
 面板接口围栏；`test/client.test.js` 用一套最小 React 桩把面板组件真的渲染一遍，
-盯住按钮文案与「表单是独立模态」这类只有看一眼才发现的问题。
+盯住按钮文案与「表单是独立模态」这类只有看一眼才发现的问题；
+`test/market-index.test.js`：读 `index.json` 并断言它与 `package.json`、
+git HEAD 一致，格式符合 format 1；设置 `DSH_MARKET_INDEX_VALIDATOR` 时会用
+DSH 官方校验器再验一遍。
 
 测试不依赖 Harness 运行时：用最小的假 `ctx` 驱动真实的 store / crypto / access / routes。
 私钥用**内存钥匙串**（接口与真实后端一致），只有一条用例会真的建一个临时钥匙串
