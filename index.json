@@ -1,0 +1,66 @@
+{
+  "format": 1,
+  "title": {
+    "en": "TasoHower's DSH plugins",
+    "zh": "TasoHower 的 DSH 插件"
+  },
+  "description": {
+    "en": "Plugins published by TasoHower.",
+    "zh": "TasoHower 发布的 DSH 插件。"
+  },
+  "metadata": {
+    "categories": {
+      "security": {
+        "title": {
+          "en": "Security & Permissions",
+          "zh": "安全与权限"
+        }
+      }
+    }
+  },
+  "plugins": [
+    {
+      "name": "dsh-sign",
+      "title": {
+        "en": "Secrets vault",
+        "zh": "密钥箱"
+      },
+      "description": {
+        "en": "Encrypted local vault for passwords, tokens and keys, with a per-entry agent access policy (automatic, needs approval, or refused) and Touch ID confirmation for sensitive reads.",
+        "zh": "本地加密的密码、令牌与私钥仓库，逐条设置 agent 权限（自动取用 / 需要批准 / 禁止）；敏感操作要 Touch ID 或登录密码确认。"
+      },
+      "author": "TasoHower",
+      "homepage": "https://github.com/TasoHower/dsh-sign#readme",
+      "repository": {
+        "url": "https://github.com/TasoHower/dsh-sign"
+      },
+      "icon": "icon.svg",
+      "metadata": {
+        "category": "security",
+        "keywords": [
+          "secrets",
+          "vault",
+          "password-manager",
+          "credentials",
+          "keychain"
+        ],
+        "labels": [],
+        "sortKeys": {}
+      },
+      "versions": [
+        {
+          "version": "0.1.0",
+          "publishTimestamp": 1796185680,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/TasoHower/dsh-sign",
+            "commit": "e168f7d82b9e8747eeabea1ad6af3d7007882ff6"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-0"
+          }
+        }
+      ]
+    }
+  ]
+}
